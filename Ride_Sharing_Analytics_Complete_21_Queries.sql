@@ -1,0 +1,352 @@
+-- Ride-Sharing Analytics Capstone Project
+-- Complete SQL query collection (21 tasks)
+-- Database: ride_sharing_analytics
+-- SQL dialect: MySQL 8.0+
+--
+-- Tables used:
+-- rides_sql_import, drivers, users, payments, support_tickets
+--
+-- IMPORTANT DATA NOTES:
+-- 1. Date strings are converted using the formats identified in the project:
+--    rides/payments/support tickets: MM/DD/YYYY; users: DD/MM/YYYY.
+-- 2. Task 4 uses the latest date in the dataset as its reference date,
+--    not the computer's current date.
+-- 3. Users contains repeated UserID values in the supplied data. Queries
+--    joining users to other tables can therefore multiply rows. Task 5
+--    uses MAX(Name) to return one name per UserID, but that is a workaround,
+--    not a data-cleaning solution. Validate user-level results carefully.
+-- 4. Task 19 retains the original >1,000 completed-rides threshold. The
+--    project analysis found no driver above that threshold.
+-- 5. Task 20 uses payment status 'Successful'; confirm this exact value
+--    matches the imported Payments table before interpreting the result.
+--
+-- 01. Users who joined in 2024 and used a referral
+SELECT
+    UserID,
+    Name,
+    JoinDate,
+    ReferralUsed
+FROM users
+WHERE YEAR(STR_TO_DATE(JoinDate, '%d/%m/%Y')) = 2024
+  AND ReferralUsed = 'Yes'
+ORDER BY Name;
+
+-- 02. Completed wallet rides longer than 30 km
+SELECT
+    RideID,
+    UserID,
+    DriverID,
+    Distance_km,
+    Fare,
+    PaymentMethod,
+    Status
+FROM rides_sql_import
+WHERE Distance_km > 30
+  AND PaymentMethod = 'Wallet'
+  AND Status = 'Completed'
+ORDER BY Distance_km DESC;
+
+-- 03. Total rides handled by each driver
+SELECT
+    d.DriverID,
+    d.Name,
+    COUNT(r.RideID) AS Total_Rides
+FROM drivers d
+LEFT JOIN rides_sql_import r
+    ON d.DriverID = r.DriverID
+GROUP BY d.DriverID, d.Name
+ORDER BY Total_Rides DESC;
+
+-- 04. Drivers with no completed rides in the latest 60 days of the dataset
+WITH Dataset_Latest_Date AS (
+    SELECT MAX(STR_TO_DATE(RideDate, '%m/%d/%Y')) AS Latest_Ride_Date
+    FROM rides_sql_import
+)
+SELECT
+    d.DriverID,
+    d.Name,
+    d.City,
+    d.IsActive
+FROM drivers d
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM rides_sql_import r
+    CROSS JOIN Dataset_Latest_Date x
+    WHERE r.DriverID = d.DriverID
+      AND r.Status = 'Completed'
+      AND STR_TO_DATE(r.RideDate, '%m/%d/%Y')
+          > DATE_SUB(x.Latest_Ride_Date, INTERVAL 60 DAY)
+);
+
+-- 05. Unresolved support tickets with user and ride details
+SELECT
+    s.TicketID,
+    (
+        SELECT MAX(u.Name)
+        FROM users u
+        WHERE u.UserID = s.UserID
+    ) AS User_Name,
+    r.RideDate,
+    s.IssueType,
+    s.Status
+FROM support_tickets s
+LEFT JOIN rides_sql_import r
+    ON s.RideID = r.RideID
+WHERE s.Status IN ('Pending', 'Escalated')
+ORDER BY s.Status, s.TicketID;
+
+-- 06. Average fare and ride count by vehicle type
+SELECT
+    d.VehicleType,
+    COUNT(r.RideID) AS Total_Rides,
+    ROUND(AVG(r.Fare), 2) AS Average_Fare
+FROM rides_sql_import r
+JOIN drivers d
+    ON r.DriverID = d.DriverID
+GROUP BY d.VehicleType
+ORDER BY Average_Fare DESC;
+
+-- 07. Completed rides by city and payment method
+SELECT
+    Start_Location AS City,
+    PaymentMethod,
+    COUNT(*) AS Completed_Rides
+FROM rides_sql_import
+WHERE Status = 'Completed'
+GROUP BY Start_Location, PaymentMethod
+ORDER BY City, Completed_Rides DESC;
+
+-- 08. Average distance and duration per driver
+SELECT
+    d.DriverID,
+    d.Name,
+    COUNT(r.RideID) AS Total_Rides,
+    ROUND(AVG(r.Distance_km), 2) AS Avg_Distance_KM,
+    ROUND(AVG(r.Duration_min), 2) AS Avg_Duration_Min
+FROM drivers d
+JOIN rides_sql_import r
+    ON d.DriverID = r.DriverID
+GROUP BY d.DriverID, d.Name
+ORDER BY Avg_Distance_KM DESC;
+
+-- 09. Top 10 drivers by average tip percentage
+SELECT
+    r.DriverID,
+    d.Name,
+    COUNT(*) AS Total_Rides,
+    ROUND(
+        AVG(r.Tip / NULLIF(r.Fare, 0)) * 100,
+        2
+    ) AS Avg_Tip_Percentage
+FROM rides_sql_import r
+JOIN drivers d
+    ON r.DriverID = d.DriverID
+GROUP BY r.DriverID, d.Name
+ORDER BY Avg_Tip_Percentage DESC
+LIMIT 10;
+
+-- 10. Support-ticket count by city and issue type
+SELECT
+    u.City,
+    s.IssueType,
+    COUNT(*) AS Ticket_Count
+FROM support_tickets s
+JOIN users u
+    ON s.UserID = u.UserID
+GROUP BY u.City, s.IssueType
+ORDER BY u.City, Ticket_Count DESC;
+
+-- 11. Rank drivers by completed rides within each city
+WITH Driver_Rides AS (
+    SELECT
+        d.City,
+        d.DriverID,
+        d.Name,
+        COUNT(r.RideID) AS Completed_Rides
+    FROM drivers d
+    JOIN rides_sql_import r
+        ON d.DriverID = r.DriverID
+    WHERE r.Status = 'Completed'
+    GROUP BY d.City, d.DriverID, d.Name
+)
+SELECT
+    City,
+    DriverID,
+    Name,
+    Completed_Rides,
+    RANK() OVER (
+        PARTITION BY City
+        ORDER BY Completed_Rides DESC
+    ) AS City_Rank
+FROM Driver_Rides
+ORDER BY City, City_Rank;
+
+-- 12. Cumulative revenue generated by each user
+SELECT
+    UserID,
+    STR_TO_DATE(RideDate, '%m/%d/%Y') AS Ride_Date,
+    Fare,
+    Tip,
+    ROUND(
+        SUM(Fare + Tip) OVER (
+            PARTITION BY UserID
+            ORDER BY STR_TO_DATE(RideDate, '%m/%d/%Y'), RideID
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ),
+        2
+    ) AS Cumulative_Revenue
+FROM rides_sql_import
+WHERE Status = 'Completed'
+ORDER BY UserID, Ride_Date, RideID;
+
+-- 13. Most recent ride date for each user
+SELECT
+    UserID,
+    MAX(STR_TO_DATE(RideDate, '%m/%d/%Y')) AS Last_Ride_Date,
+    COUNT(RideID) AS Total_Rides
+FROM rides_sql_import
+GROUP BY UserID
+ORDER BY Last_Ride_Date DESC;
+
+-- 14. Running average fare for each user
+SELECT
+    UserID,
+    STR_TO_DATE(RideDate, '%m/%d/%Y') AS Ride_Date,
+    Fare,
+    ROUND(
+        AVG(Fare) OVER (
+            PARTITION BY UserID
+            ORDER BY STR_TO_DATE(RideDate, '%m/%d/%Y'), RideID
+            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+        ),
+        2
+    ) AS Running_Avg_Fare
+FROM rides_sql_import
+ORDER BY UserID, Ride_Date, RideID;
+
+-- 15. Users who raised support tickets but never gave a tip
+SELECT DISTINCT
+    u.UserID,
+    u.Name,
+    u.City
+FROM users u
+JOIN support_tickets s
+    ON u.UserID = s.UserID
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM rides_sql_import r
+    WHERE r.UserID = u.UserID
+      AND r.Tip > 0
+)
+ORDER BY u.UserID;
+
+-- 16. Drivers whose average rating increased over the previous available month
+WITH Monthly_Ratings AS (
+    SELECT
+        DriverID,
+        DATE_FORMAT(
+            STR_TO_DATE(RideDate, '%m/%d/%Y'),
+            '%Y-%m'
+        ) AS Ride_Month,
+        AVG(Rating) AS Avg_Rating
+    FROM rides_sql_import
+    WHERE Status = 'Completed'
+    GROUP BY DriverID, Ride_Month
+),
+Recent_Ratings AS (
+    SELECT
+        DriverID,
+        Ride_Month,
+        Avg_Rating,
+        LAG(Avg_Rating) OVER (
+            PARTITION BY DriverID
+            ORDER BY Ride_Month
+        ) AS Previous_Available_Month_Rating
+    FROM Monthly_Ratings
+)
+SELECT
+    DriverID,
+    Ride_Month,
+    ROUND(Previous_Available_Month_Rating, 2) AS Previous_Rating,
+    ROUND(Avg_Rating, 2) AS Current_Rating
+FROM Recent_Ratings
+WHERE Avg_Rating > Previous_Available_Month_Rating
+ORDER BY DriverID, Ride_Month;
+
+-- 17. Top 3 cities by completed-ride revenue
+SELECT
+    Start_Location AS City,
+    ROUND(SUM(Fare + Tip), 2) AS Total_Revenue
+FROM rides_sql_import
+WHERE Status = 'Completed'
+GROUP BY Start_Location
+ORDER BY Total_Revenue DESC
+LIMIT 3;
+
+-- 18. Completed rides in each driver's home city
+SELECT
+    d.DriverID,
+    d.Name,
+    d.City AS Home_City,
+    COUNT(r.RideID) AS Home_City_Rides
+FROM drivers d
+LEFT JOIN rides_sql_import r
+    ON d.DriverID = r.DriverID
+    AND d.City = r.Start_Location
+    AND r.Status = 'Completed'
+GROUP BY d.DriverID, d.Name, d.City
+ORDER BY Home_City_Rides DESC;
+
+-- 19. Count drivers by vehicle type with more than 1,000 completed rides
+SELECT
+    d.VehicleType,
+    COUNT(*) AS Driver_Count
+FROM drivers d
+WHERE d.DriverID IN (
+    SELECT DriverID
+    FROM rides_sql_import
+    WHERE Status = 'Completed'
+    GROUP BY DriverID
+    HAVING COUNT(RideID) > 1000
+)
+GROUP BY d.VehicleType
+ORDER BY Driver_Count DESC;
+
+-- 20. Users with more than 5 rides and no successful payment
+SELECT
+    u.UserID,
+    u.Name,
+    u.City,
+    COUNT(DISTINCT r.RideID) AS Total_Rides
+FROM users u
+JOIN rides_sql_import r
+    ON u.UserID = r.UserID
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM payments p
+    JOIN rides_sql_import pr
+        ON p.RideID = pr.RideID
+    WHERE pr.UserID = u.UserID
+      AND p.Status = 'Successful'
+)
+GROUP BY u.UserID, u.Name, u.City
+HAVING COUNT(DISTINCT r.RideID) > 5
+ORDER BY Total_Rides DESC;
+
+-- 21. Top 10 drivers by average fare per minute on rides over 10 km
+SELECT
+    d.DriverID,
+    d.Name,
+    COUNT(r.RideID) AS Total_Rides,
+    ROUND(
+        AVG(r.Fare / NULLIF(r.Duration_min, 0)),
+        2
+    ) AS Avg_Fare_Per_Minute
+FROM drivers d
+JOIN rides_sql_import r
+    ON d.DriverID = r.DriverID
+WHERE r.Distance_km > 10
+  AND r.Duration_min > 0
+GROUP BY d.DriverID, d.Name
+ORDER BY Avg_Fare_Per_Minute DESC
+LIMIT 10;
